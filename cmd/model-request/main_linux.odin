@@ -27,17 +27,25 @@ review_admission :: proc(live:^r.PreparedProposal,id:[16]u8,start:i64) -> int {
 	arena:=cast(^mem.Arena)context.allocator.data
 	result:=r.marker_review(fd,peer,live,start,arena,id)
 	fmt.println(result.status)
-	when #config(WARBAND_MODEL_DISPATCH,false) {
+	dispatch :: #config(WARBAND_MODEL_DISPATCH,false)
+	complete :: #config(WARBAND_MODEL_COMPLETION,false)
+	#assert(!(dispatch && complete))
+	when dispatch || complete {
 		if result.status==.Permitted {
-			l.close(l.Fd(fd))
-			l.close(l.Fd(sock))
-			fd,sock=-1,-1
-			when #config(WARBAND_MARKER_GATE_PROOF,false) {
-				if l.kill(l.getpid(),.SIGSTOP)!=.NONE { return 1 }
+			l.close(l.Fd(fd)); fd=-1
+			l.close(l.Fd(sock)); sock=-1
+			when complete {
+				outcome:=r.model_complete_marker(live,&result.grant,peer,start,arena,id)
+				fmt.println("ModelCompletion",outcome)
+				return 0 if outcome==.Completed || outcome==.Recorded || outcome==.CompletionIncomplete || outcome==.CompletionReconciliation else 1
+			} else {
+				when #config(WARBAND_MARKER_GATE_PROOF,false) {
+					if l.kill(l.getpid(),.SIGSTOP)!=.NONE { return 1 }
+				}
+				outcome:=r.model_dispatch_gate(live,&result.grant,peer,start,arena,id)
+				fmt.println("DispatchGate",outcome)
+				return 0 if outcome==.Eligible else 1
 			}
-			outcome:=r.model_dispatch_gate(live,&result.grant,peer,start,arena,id)
-			fmt.println("DispatchGate",outcome)
-			return 0 if outcome==.Eligible else 1
 		}
 	}
 	return 0 if result.status==.Permitted || result.status==.Rejected else 1

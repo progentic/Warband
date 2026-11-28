@@ -83,11 +83,17 @@ review_snapshot :: proc(w: store.VerifiedWriter,s: ^client.Session,root: e.Check
 	h: r.RequestHistory
 	snap,status:=intake_snapshot(w,s,root,&h)
 	if status!=.Ready && status!=.PendingConfirmation { return snap,status }
-	if !client.within_budget(s,2*u64(h.count)+1) { return {},.RecoveryLimitExceeded }
-	if !catalog_matches(&h) || !store.request_inventory(w,&h) { return {},.IntegrityFault }
-	spent,ok:=check_pair(w,snap,&h)
-	if !ok || spent!=expected { return {},.IntegrityFault }
+	if !verified_model_binding(w,s,snap.cp,snap.rows,snap.replay,&h,expected) {
+		return {},.RecoveryLimitExceeded if s.exhausted else .IntegrityFault
+	}
 	return snap,status
+}
+
+@(private)
+verified_model_binding :: proc(w:store.VerifiedWriter,s:^client.Session,cp:e.Checkpoint,rows:[]r.Row,view:r.Result,h:^r.RequestHistory,id:[16]u8) -> bool {
+	if !client.within_budget(s,2*u64(h.count)+1) || !catalog_matches(h) || !store.request_inventory(w,h) { return false }
+	spent,ok:=check_pair(w,IntakeSnapshot{cp=cp,rows=rows,replay=view},h)
+	return ok && spent==id
 }
 
 @(private)

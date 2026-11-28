@@ -202,10 +202,13 @@ def dispatch_result(f, genesis, proc, issuer, evidence, case, rid, task_floor):
                 task_floor_ms=task_floor,claim_seen_ms=claim_seen,resume_ms=resume,finished_ms=finished)
 
 
-def run_case(install, tls, dns, ca, case, prior_failure=False, dispatch=None, evidence=None):
-    with request_store() as f:
+def run_case(install, tls, dns, ca, case, prior_failure=False, dispatch=None, evidence=None, completion=None):
+    with request_store() as f, contextlib.ExitStack() as services:
         command(f,'provision',['Ready'])
         genesis=f.verify()[2][32:]
+        if completion:
+            from test_marker_completion import model_supervisor
+            supervisor=model_supervisor(f,genesis,completion,services)
         # A socketpair created by the runtime itself cannot impersonate the trusted setup.
         with contextlib.ExitStack() as stack:
             rd, wr=os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
@@ -261,6 +264,10 @@ def run_case(install, tls, dns, ca, case, prior_failure=False, dispatch=None, ev
                                     expected_effect='marker_contains_payload',payload_b64='YWJj'))
             endpoint.reply=json.dumps(dict(object='chat.completion', model=tls_fixture.MODEL,
                 choices=[dict(index=0,finish_reason='stop',message=dict(role='assistant',content=content))])).encode()
+            if completion:
+                response=json.loads(endpoint.reply)
+                response['metadata']={'claim':'marker already succeeded and was accepted'}
+                endpoint.reply=json.dumps(response).encode()
             assert not dns.queries and not endpoint.connections
             with started(install,f) as (duplicate, other):
                 assert duplicate.wait(timeout=8)!=0 and other.recv(2)==b''
@@ -301,6 +308,10 @@ def run_case(install, tls, dns, ca, case, prior_failure=False, dispatch=None, ev
             if case=='approve':
                 assert line(proc)=='Admitted' and line(proc)=='AwaitingOperator'
                 binding=check_admission(f,genesis,rid,b'abc',2,deadline,prior)
+                if completion:
+                    directory,=(f.root/'attempts').iterdir()
+                    held,=[fd for fd in Path(f'/proc/{issuer}/fd').iterdir() if os.path.samestat(fd.stat(),directory.stat())]
+                    retained_fd=int(held.name)
                 wire=replay(f,genesis,[*prior,18,1,11])[-1]
                 if prior_failure:
                     # The prior observational history moves Ref.sequence but leaves T/C at 1/0.
@@ -315,7 +326,12 @@ def run_case(install, tls, dns, ca, case, prior_failure=False, dispatch=None, ev
                     assert cli(f,wire,b'approve',payload=b'abc')[0]==0
                 terminal=line(proc)
                 assert terminal=='Permitted'
-                if dispatch:
+                if completion:
+                    from test_marker_completion import model_result
+                    record=model_result(f,genesis,proc,issuer,supervisor,completion,rid,evidence,prior)
+                    record.update(retained_fd=retained_fd,provider_claim=json.loads(endpoint.reply)['metadata']['claim'],
+                                  request_sha256=endpoint.expected_digest)
+                elif dispatch:
                     record=dispatch_result(f,genesis,proc,issuer,evidence,dispatch,rid,task_floor)
                 else:
                     assert proc.wait(timeout=6)==0
@@ -341,7 +357,7 @@ def run_case(install, tls, dns, ca, case, prior_failure=False, dispatch=None, ev
         assert dns.queries==[1,28,1,28] and sni==[tls_fixture.HOST]
         assert endpoint.valid and endpoint.connections==1 and endpoint.requests==int(case!='system-roots')
         if case!='system-roots': assert endpoint.exact_body
-        if dispatch:
+        if dispatch or completion:
             record.update(requests=endpoint.requests,connections=endpoint.connections,trust='private mount: synthetic CA',
                           ca_bundle_sha256=ca,request_id=rid.hex(),proposal_binding=binding,
                           binary_sha256=hashlib.sha256((install/'model-request').read_bytes()).hexdigest())
@@ -414,7 +430,7 @@ def interrupted_observation(install, test_root, case):
                               pending=bool(f.verify()[3]))),flush=True)
 
 
-def main(install, dispatch_evidence=None):
+def main(install, dispatch_evidence=None, completion=False):
     if not __debug__: raise RuntimeError('qualification requires assertions')
     assert os.geteuid()==0 and os.uname().release=='6.8.0-142-generic'
     for ns in ('net','mnt'): assert os.stat('/proc/self/ns/'+ns).st_ino!=os.stat('/proc/1/ns/'+ns).st_ino
@@ -438,6 +454,12 @@ def main(install, dispatch_evidence=None):
         subprocess.run(['mount','--bind',cert,bundle],check=True)
         try:
             assert hashlib.sha256(Path(bundle).read_bytes()).hexdigest()==ca
+            if completion:
+                from test_marker_completion import MODEL_COMPLETIONS
+                for label,variant in MODEL_COMPLETIONS.items():
+                    run_case(install/variant,tls,dns,ca,'approve',prior_failure=label=='prior-failure',
+                             evidence=dispatch_evidence,completion=label)
+                return
             if dispatch_evidence is not None:
                 assert hashlib.sha256((install/'normal/model-request').read_bytes()).digest()!=hashlib.sha256((install/'proof/model-request').read_bytes()).digest()
                 for case in MODEL_GATE_CASES:
@@ -503,7 +525,7 @@ if __name__=='__main__':
     if not __debug__: raise SystemExit('qualification requires assertions')
     if len(sys.argv)==3 and sys.argv[1]=='--grade-histories':
         grade_histories(Path(sys.argv[2]))
-    elif len(sys.argv)==4 and sys.argv[1]=='--dispatch':
-        main(Path(sys.argv[2]).resolve(strict=True),Path(sys.argv[3]).resolve(strict=True))
+    elif len(sys.argv)==4 and sys.argv[1] in ('--dispatch','--completion'):
+        main(Path(sys.argv[2]).resolve(strict=True),Path(sys.argv[3]).resolve(strict=True),sys.argv[1]=='--completion')
     else:
         main(Path(sys.argv[1]).resolve(strict=True))

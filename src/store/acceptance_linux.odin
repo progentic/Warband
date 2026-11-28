@@ -21,6 +21,14 @@ ACCEPTED_DDL :: `CREATE TABLE accepted_attempts (
 
 @(private)
 AcceptedBinding :: struct {attempt: e.AttemptId, transition: e.TransitionId, reference: e.EventRef}
+// Carry the issuer's expected identity and the runtime's existing provenance
+// verifier into the store's own snapshot (including BEGIN IMMEDIATE).
+ModelCompletionBinding :: struct {
+	id: [16]u8,
+	root: e.Checkpoint,
+	receipts: []r.Receipt,
+	verify: proc(w:VerifiedWriter,s:^client.Session,cp:e.Checkpoint,rows:[]r.Row,view:r.Result,h:^r.RequestHistory,id:[16]u8) -> bool,
+}
 @(private)
 AcceptanceCheck :: struct {
 	using binding: AcceptedBinding,
@@ -30,10 +38,12 @@ AcceptanceCheck :: struct {
 	receipts: []r.Receipt,
 	noop: a.TransitionAccepted,
 	marker_event: a.MarkerAccepted,
+	model: Maybe(ModelCompletionBinding),
+	transaction_issue: ^MarkerAcceptanceIssue,
 }
 MarkerAcceptanceIssue :: enum {None, Unavailable, HistorySegmentInvalid, HistoryRowsInvalid,
                                HistoryReceiptCountInvalid, HistoryReceiptBindingInvalid, HistoryProjectionInvalid, IndexInvalid,
-                               VerdictInvalid, VersionsInvalid, ReferenceInvalid, CommitUnconfirmed}
+                               VerdictInvalid, VersionsInvalid, ReferenceInvalid, CommitUnconfirmed, RequestBindingInvalid, TransactionBindingInvalid}
 
 @(private)
 insert_accepted :: proc(db: Database, binding: AcceptedBinding) -> bool {
@@ -145,13 +155,13 @@ marker_rows :: proc(state: ^WriterState,cp: e.Checkpoint,s: ^client.Session) -> 
 }
 
 @(private)
-marker_acceptance_view :: proc(w: VerifiedWriter,cp,root: e.Checkpoint,receipts: []r.Receipt,s: ^client.Session) -> (r.Result,u64,MarkerAcceptanceIssue) {
+marker_acceptance_view :: proc(w: VerifiedWriter,cp,root: e.Checkpoint,receipts: []r.Receipt,s: ^client.Session,model: Maybe(ModelCompletionBinding)=nil) -> (r.Result,u64,MarkerAcceptanceIssue) {
 	state := cast(^WriterState)w
 	imports: [dynamic]Import
 	bindings: [dynamic]AcceptedBinding
 	defer delete(imports)
 	defer delete(bindings)
-	seg,valid := inspect_segment(state,cp,root.head,&imports,s,nil,&bindings,marker=true)
+	seg,valid := inspect_segment(state,cp,root.head,&imports,s,nil,&bindings,marker=true,requests=model!=nil)
 	if !valid || seg.journal!=cp || !mark_matches(state,cp.store,seg.last_import) { return {},0,.HistorySegmentInvalid }
 	if !index_matches(state,bindings[:]) { return {},0,.IndexInvalid }
 	if len(imports)!=len(receipts) { return {},0,.HistoryReceiptCountInvalid }
@@ -161,9 +171,19 @@ marker_acceptance_view :: proc(w: VerifiedWriter,cp,root: e.Checkpoint,receipts:
 	rows,read := marker_rows(state,cp,s)
 	if !read { return {},0,.HistoryRowsInvalid }
 	segments := [?]r.Segment{{rows=rows}}
-	view := r.project_markers(root,cp,nil,segments[:],receipts)
+	view: r.Result
+	h: r.RequestHistory
+	if model!=nil {
+		if !client.within_budget(s,u64(len(h.entries))*u64(len(rows))) { return {},0,.Unavailable }
+		view,h=r.project_requests(root,cp,nil,segments[:],receipts)
+	} else {
+		view=r.project_markers(root,cp,nil,segments[:],receipts)
+	}
 	if view.error!=.None || view.readiness!=.Ready || view.receipts_used!=len(receipts) || len(view.tasks)!=1 || !view.tasks[0].marker {
 		return view,seg.last_import,.HistoryProjectionInvalid
+	}
+	if m,bound:=model.(ModelCompletionBinding); bound {
+		if m.verify==nil || !m.verify(w,s,cp,rows,view,&h,m.id) { return view,seg.last_import,.Unavailable if s.exhausted else .RequestBindingInvalid }
 	}
 	return view,seg.last_import,.None
 }
@@ -182,15 +202,19 @@ marker_acceptance_preflight :: proc(w: VerifiedWriter,view: r.Result,check: Acce
 
 @(private)
 marker_eligible_in_transaction :: proc(w: VerifiedWriter,cp: e.Checkpoint,check: AcceptanceCheck) -> bool {
-	view,_,issue := marker_acceptance_view(w,cp,check.root,check.receipts,check.session)
+	view,_,issue := marker_acceptance_view(w,cp,check.root,check.receipts,check.session,check.model)
+	if issue==.RequestBindingInvalid && check.transaction_issue!=nil { check.transaction_issue^=.TransactionBindingInvalid }
 	return issue==.None && marker_acceptance_preflight(w,view,check)==.None
 }
 
-@(private)
-marker_index_snapshot :: proc(w: VerifiedWriter,cp: e.Checkpoint,s: ^client.Session) -> bool {
+marker_index_snapshot :: proc(w: VerifiedWriter,cp: e.Checkpoint,s: ^client.Session,model: Maybe(ModelCompletionBinding)=nil) -> bool {
 	db := (cast(^WriterState)w).db
 	if !change(db,"BEGIN") { return false }
 	defer change(db,"ROLLBACK")
+	if m,bound:=model.(ModelCompletionBinding); bound {
+		_,_,issue:=marker_acceptance_view(w,cp,m.root,m.receipts,s,model)
+		return issue==.None
+	}
 	imports: [dynamic]Import
 	bindings: [dynamic]AcceptedBinding
 	defer delete(imports)
@@ -213,19 +237,20 @@ append_acceptance :: proc(w: VerifiedWriter,s: ^client.Session,cp: e.Checkpoint,
 	return ok
 }
 
-append_marker_acceptance :: proc(w: VerifiedWriter,s: ^client.Session,root,cp: e.Checkpoint,receipts: []r.Receipt,v: a.MarkerAccepted) -> MarkerAcceptanceIssue {
+append_marker_acceptance :: proc(w: VerifiedWriter,s: ^client.Session,root,cp: e.Checkpoint,receipts: []r.Receipt,v: a.MarkerAccepted,model: Maybe(ModelCompletionBinding)=nil) -> MarkerAcceptanceIssue {
 	db := (cast(^WriterState)w).db
 	if !change(db,"BEGIN") { return .Unavailable }
-	view,mark,issue := marker_acceptance_view(w,cp,root,receipts,s)
+	view,mark,issue := marker_acceptance_view(w,cp,root,receipts,s,model)
 	_ = change(db,"ROLLBACK")
 	if issue!=.None { return issue }
 	if cp.sequence==max(e.Sequence) || v.reference!=(e.EventRef{cp.store,cp.epoch,cp.sequence+1}) || v.previous_head!=cp.head { return .ReferenceInvalid }
 	p := view.tasks[0]
-	check := AcceptanceCheck{binding={p.attempt,v.transition,v.reference},session=s,marker=true,root=root,receipts=receipts,marker_event=v}
+	check := AcceptanceCheck{binding={p.attempt,v.transition,v.reference},session=s,marker=true,root=root,receipts=receipts,marker_event=v,model=model,transaction_issue=&issue}
 	if issue=marker_acceptance_preflight(w,view,check); issue!=.None { return issue }
 	wire,err := a.encode_marker_accepted(v,cp.store,cp.epoch)
 	digest,de := a.digest_marker_accepted(v,cp.store,cp.epoch)
 	if err!=.None || de!=.None { return .ReferenceInvalid }
 	_,ok := append_pledged(w,s,cp,mark,nil,wire[:],digest,client.wb_elapsed_ms(),s.deadline,&check,marker=true)
+	if !ok && issue==.TransactionBindingInvalid { return issue }
 	return .None if ok else .CommitUnconfirmed
 }

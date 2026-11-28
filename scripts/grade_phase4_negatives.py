@@ -201,6 +201,180 @@ def grade_dispatch(directory):
 
 
 
+def grade_completion(directory):
+    from ast import literal_eval
+    from test_marker_completion import MODEL_COMPLETIONS
+    from test_issuer_handoff import check_observation
+    rows=[r for r in records(directory/'model.jsonl') if 'completion_case' in r]
+    assert len(rows)==len(MODEL_COMPLETIONS) and {r['completion_case'] for r in rows}==set(MODEL_COMPLETIONS)
+    assert len({r['request_id'] for r in rows})==len(rows)
+    legacy=[literal_eval(s) for s in (directory/'marker.log').read_text().splitlines() if s.startswith("{'")]
+    assert len(legacy)==15 and {r['completion'] for r in legacy if 'completion' in r}==set('lapcudvr')|{'reply'}
+    assert {r['completion_crash'] for r in legacy if r.get('accepted_once')}=={15,16,17}
+    assert {r['acceptance_fault'] for r in legacy if 'acceptance_fault' in r}=={'insert','wal'}
+    assert any(r.get('refused_while_locked') and r.get('duplicate')=='original' for r in legacy)
+    sha=lambda b:hashlib.sha256(b).digest()
+    word=lambda n:struct.pack('<Q',n)
+    event_hash=lambda w:sha(b'warband.event.v1\0'+w[:-32])
+    def advance(ref,head,digest):
+        return sha(b'warband.link.v1\0'+ref+head+digest)
+    allowed={'python3','model-request','transport-normal','provision','review','systemd-run','systemctl',
+             'supervisor','marker-worker','accept','mount','umount','ip','openssl'}
+    launches={}
+    for path in (directory/'traces').glob('trace.*'):
+        for call in path.read_text().splitlines():
+            if call.startswith(('execve(','execveat(')) and call.endswith('= 0'):
+                executable=Path(re.search(r'"([^"]+)"',call)[1]).name
+                assert executable in allowed
+                launches.setdefault(executable,[]).append(int(path.suffix[1:]))
+    observed_workers=[]
+    accepted_count=handoffs=requests=0
+    for row in rows:
+        case=row['completion_case']
+        variant=MODEL_COMPLETIONS[case]
+        identity,=[line.split()[0] for line in (directory/(variant+'-identity.txt')).read_text().splitlines()
+                   if line.endswith('/model-request')]
+        assert row['binary_sha256']==identity and row['trust']=='private mount: synthetic CA'
+        assert row['connections']==row['requests']==1 and row['request_sha256']==sha(fixture_body(row['request_id'].encode())).hex()
+        assert row['provider_claim']=='marker already succeeded and was accepted'
+        requests+=row['requests']
+        wires=list(map(bytes.fromhex,row['history']))
+        cp=bytes.fromhex(row['checkpoint'])
+        head=wires[0][-32:]
+        checkpoints=[cp[:24]+word(0)+head]
+        for seq,wire in enumerate(wires,1):
+            ref=cp[:24]+word(seq)
+            assert wire[8:40]==ref and wire[-32:]==head
+            head=advance(ref,head,event_hash(wire))
+            checkpoints.append(ref+head)
+        assert cp==checkpoints[-1]
+        prefix=3 if case=='prior-failure' else 0
+        if prefix:
+            assert [w[6] for w in wires[:3]]==[18,20,19]
+            check_observation(wires[1],wires[0],False)
+            assert wires[2][56:104]==wires[0][8:40]+wires[0][56:72] and wires[0][56:72]!=wires[3][56:72]
+        accepted=case in ('control','prior-failure','lost','contention','commit15','commit16','commit17')
+        assert [w[6] for w in wires[prefix:]]==[18,1,11,12,13,14,15,16]+[17]*accepted
+        issue,_,proposal,decision,permit,claim,obs,ev=wires[prefix:prefix+8]
+        payload=proposal[187:-32]
+        rid=issue[56:72]
+        ref=proposal[8:40]
+        fp=sha(b'warband.marker.proposal.v1\0'+ref+proposal[56:-32])
+        attempt=proposal[104:120]
+        assert payload==b'abc' and sha(payload)==issue[112:144] and row['request_id']==row['request_mark']==rid.hex()
+        assert row['proposal_binding']==[ref.hex(),fp.hex()] and row['directory']==list(struct.unpack_from('<QQ',proposal,136))
+        proof=bytes.fromhex(row['commit_mark'])
+        start,end=struct.unpack_from('<QQ',issue,144)
+        assert len(proof)==56 and proof[:48]==rid+event_hash(proposal) and start<=int.from_bytes(proof[48:],'little')<end
+        stored_fp=bytes([fp[0]^1])+fp[1:] if case=='binding' else fp
+        assert list(map(bytes.fromhex,row['consumed_row']))==[rid,ref[:16],ref[16:24],ref[24:],issue[108:112],sha(payload),event_hash(proposal),stored_fp]
+        assert decision[56:156]==ref+fp+struct.pack('<I',len(payload))+sha(payload) and decision[164]==1
+        assert permit[56:88]==decision[8:40] and permit[120]==1
+        assert claim[56:-32]==permit[8:40]+attempt+permit[88:104]+word(1)+word(1)+fp
+        offer=sha(b'warband.marker.dispatch.v1\0'+claim[8:40]+proposal+fp+sha(payload)+word(1)+word(2))
+        handoff,=[s for s in row['output'] if s.startswith('BrokerHandoff ')]
+        assert handoff==f'BrokerHandoff {ref[:16].hex()} 1 {prefix+6} {attempt.hex()} {offer.hex()}'
+        handoffs+=1
+
+        def fields(line):
+            return dict(token.split('=',1) for token in line.split()[1:])
+        profile,stop=map(fields,row['supervisor'])
+        worker=int(profile['worker'])
+        assert worker==int(stop['pid']) and int(profile['runtime'])==row['issuer_pid']
+        assert int(profile['supervisor'])==row['supervisor_pid'] and row['supervisor_pid'] in launches['supervisor']
+        assert (profile['uid'],profile['fds'],profile['memory'],profile['swap'],profile['pids'])==('50003','0,1,2','33554432','0','1')
+        assert profile['group']=='/sys/fs/cgroup'+profile['worker_group'] and profile['worker_group'] not in (profile['runtime_group'],profile['supervisor_group'])
+        assert int(profile['until'])-int(profile['start'])==5000 and stop['reaped']==stop['populated_empty']=='1'
+        assert stop['output']=='0' and 0<=int(stop['elapsed'])<=5000
+        observed_workers.append(worker)
+        issuer_trace=(directory/'traces'/f"trace.{row['issuer_pid']}").read_text()
+        assert f'/{variant}/model-request"' in issuer_trace and '"handoff-abc"' in issuer_trace
+        broker,=[fields(s) for s in row['output'] if s.startswith('BrokerStop ')]
+        assert int(broker['worker'])==worker and broker['requests']=='1'
+        if case=='lost':
+            assert broker['effect']==broker['writer_closed']=='1' and broker['stop']==stop['result']=='5'
+        flags=tuple(obs[104:108])
+        expected_entry=1 if case=='absent' else 0 if case in ('no-stop','no-control') else 2
+        assert flags==(2 if case=='lost' else 1,case!='no-stop',case not in ('no-stop','no-control'),expected_entry)
+        assert obs[48:56]==struct.pack('<HHI',7,1,92) and obs[56:88]==claim[8:40]
+        assert ev[48:56]==struct.pack('<HHI',8,1,115) and ev[56:152]==obs[8:40]+claim[8:40]+event_hash(obs)
+        marker=row['marker']
+        if case=='absent': assert marker is None
+        else:
+            actual=bytes.fromhex(marker['bytes'])
+            assert actual==({'partial':b'ab','conflict':b'`bc'}.get(case,payload))
+            assert marker['device']==row['directory'][0] and marker['inode']>0 and marker['owner']==50001
+        if expected_entry==2: assert obs[108:148]==word(len(actual))+sha(actual)
+        else: assert obs[108:148]==bytes(40)
+        verified=flags[1:]==(1,1,2) and obs[108:148]==word(len(payload))+sha(payload)
+        verdict=1 if verified else 2 if flags[1:]==(1,1,1) else 3
+        assert ev[154]==verdict
+        dirname=proposal[120:136].hex()
+        held=rf"{row['retained_fd']}<([^<>]+/attempts/{dirname})>"
+        observe=rf'openat\({held}, "marker", O_RDONLY\|O_NONBLOCK\|O_NOFOLLOW\|O_CLOEXEC\)'
+        reads=list(re.finditer(observe,issuer_trace))
+        assert len(reads)==int(expected_entry!=0)
+        if case in ('control','lost','prior-failure'):
+            create=re.search(rf'openat\({held}, "marker", O_WRONLY\|O_CREAT\|O_EXCL\|O_NOFOLLOW\|O_CLOEXEC, 0600\) = (\d+)<',issuer_trace)
+            assert create and create.end()<reads[0].start() and create[1]==reads[0][1]
+            interval=issuer_trace[create.end():reads[0].start()]
+            leaf=f'{create[2]}<{create[1]}/marker>'
+            sync=interval.index(f'fsync({leaf}) = 0')
+            close=interval.index(f'close({leaf}) = 0',sync)
+            assert interval.index(f"fsync({row['retained_fd']}<{create[1]}>) = 0",close)>close
+
+        pending=bytes.fromhex(row['pledge'])
+        assert bool(pending)==(case=='binding')
+        if pending:
+            assert len(pending)==136 and pending[:72]==cp+word(len(wires)+1)
+            assert pending[72:104]==advance(cp[:24]+pending[64:72],head,pending[104:])
+            assert 'AcceptanceTransaction TransactionBindingInvalid' in row['output'] and verified
+        if case.startswith('stale-'):
+            assert verified and 'AcceptancePreflight '+('VersionsInvalid' if case=='stale-version' else 'ReferenceInvalid') in row['output']
+        assert row['projection']==(None if pending else [2,3] if accepted else [1,2])
+        index=row['index']
+        if accepted:
+            event=wires[-1]
+            assert verified and event[48:56]==struct.pack('<HHI',5,1,105)
+            assert event[56:120]==ev[8:40]+claim[8:40] and struct.unpack_from('<QQQ',event,136)==(1,2,2) and event[160]==2
+            assert index==[[attempt.hex(),event[120:136].hex(),event[32:40].hex()]]
+            accepted_count+=len(index)
+        else: assert index==[]
+        interrupted=row['interrupted']
+        assert bool(interrupted)==case.startswith('commit')
+        if interrupted:
+            edge=int(case[-2:])
+            n=edge-8
+            frozen=bytes.fromhex(interrupted['checkpoint'])
+            p=bytes.fromhex(interrupted['pledge'])
+            tail=wires[n-1]
+            assert frozen==checkpoints[n-1] and interrupted['history']==row['history'][:n] and tail[6]==edge
+            assert p==frozen+tail[32:40]+checkpoints[n][32:]+event_hash(tail)
+            assert interrupted['index']==(index if edge==17 else [])
+        finalizers=row['finalizers']
+        assert len(finalizers)==int(accepted)+int(case=='binding' or case=='contention' or bool(interrupted))
+        for final in finalizers:
+            assert final['pid'] in launches['review'] and final['pid']!=row['issuer_pid']
+            ft=(directory/'traces'/f"trace.{final['pid']}").read_text()
+            assert f'"finalize", "{rid.hex()}"' in ft and not re.search(r'^(?:clone3?|v?fork)\(',ft,re.M)
+            assert all(re.fullmatch('[a-f0-9]{64}',final[key]) for key in ('before','after'))
+        if accepted:
+            settled=finalizers[-1]
+            assert settled['rc']==0 and settled['output']==[f'CompletionRef {ref[:16].hex()} 1 {len(wires)}','Completion Recorded']
+            assert settled['before']==settled['after']
+        if interrupted: assert finalizers[0]['rc']==0 and finalizers[0]['before']!=finalizers[0]['after']
+        if case in ('binding','contention'):
+            denied=finalizers[0]
+            assert denied['rc']==1 and denied['output']==['Completion CompletionUnconfirmed'] and denied['before']==denied['after']
+    assert sorted(launches['marker-worker'])==sorted(observed_workers) and len(set(observed_workers))==len(rows)
+    return dict(negative={'WB-NEG-005':'One indexed transition under contention, interruption and repeated finalization.',
+                          'WB-NEG-006':'Stale claim, evaluation and version rejected at acceptance; changed consumption rejected inside the transaction.',
+                          'WB-NEG-007':'Provider success metadata conferred no authority; evaluator required a bound observation.'},
+                provider_requests=requests,broker_handoffs=handoffs,worker_launches=len(observed_workers),
+                accepted_transitions=accepted_count,redispatches=0,marker_regressions=len(legacy),
+                remaining='Live provider, activation and phase exit await separate authorization.')
+
+
 def inventory(directory, manifest_name="negative-manifest.json"):
     result = {}
     for path in sorted(directory.rglob('*')):
@@ -216,24 +390,25 @@ def main(args):
     if not __debug__ or len(args)<2: raise ValueError('qualification requires assertions, mode and evidence path')
     mode, directory = args[0],Path(args[1]).resolve(strict=True)
     dispatch = mode in ('--seal-dispatch','--verify-dispatch')
-    manifest = directory/('dispatch-manifest.json' if dispatch else 'negative-manifest.json')
-    grader = grade_dispatch if dispatch else grade
+    completion = mode in ('--seal-completion','--verify-completion')
+    manifest = directory/('completion-manifest.json' if completion else 'dispatch-manifest.json' if dispatch else 'negative-manifest.json')
+    grader = grade_completion if completion else grade_dispatch if dispatch else grade
     if mode=='--codecs' and len(args)==2:
         for pkg in codec_packages():
             execute_package(ROOT/'.local/toolchains/odin-linux_amd64/odin',directory/'codecs',pkg)
         return
-    if mode in ('--verify','--verify-dispatch') and len(args)==3:
+    if mode in ('--verify','--verify-dispatch','--verify-completion') and len(args)==3:
         assert hashlib.sha256(manifest.read_bytes()).hexdigest()==args[2], 'manifest hash mismatch'
         report=json.loads(manifest.read_text())
         assert report['files']==inventory(directory,manifest.name) and report['coverage']==grader(directory)
-    elif mode in ('--seal','--seal-dispatch') and len(args)==3:
+    elif mode in ('--seal','--seal-dispatch','--seal-completion') and len(args)==3:
         assert len(args[2])==40 and all(c in '0123456789abcdef' for c in args[2])
         report=dict(tree=args[2], kernel='6.8.0-142-generic', coverage=grader(directory), files=inventory(directory,manifest.name))
         with manifest.open('x') as stream: json.dump(report,stream,sort_keys=True,indent=2)
     else: raise ValueError('expected --codecs, --seal TREE or --verify MANIFEST_SHA256')
     summary=dict(tree=report['tree'],manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
                  negative_rows=len(report['coverage']['negative']))
-    if dispatch: summary['worker_launches']=report['coverage']['worker_launches']
+    if dispatch or completion: summary['worker_launches']=report['coverage']['worker_launches']
     else: summary['learned_promotion']='rejected'
     print(json.dumps(summary))
 
