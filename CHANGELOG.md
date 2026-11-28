@@ -4,6 +4,12 @@ All notable changes to Warband are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.2.11 - 2026-11-28
+
+### Added
+
+- Added offline dispatch qualification for an approved model-origin marker proposal. Both gate checks verify the consumed request against custody. The qualification reads back the claim and its payload or capability-expiry refusal and counts handoffs at the broker boundary.
+
 ## 0.2.10 - 2026-11-27
 
 ### Added

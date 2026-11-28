@@ -18,7 +18,7 @@ import threading
 import time
 
 import test_provider_transport as tls_fixture
-from test_marker_approval import cli
+from test_marker_approval import cli, server
 from test_model_request import actor, command, request_store
 from test_provider_connector import DNS, STUB
 from test_receipt_import import OUT
@@ -122,7 +122,87 @@ def inspect_provider_fds(f, issuer, courier, launcher, provisioner, roles):
         assert not any('memfd:' in v for v in fd_targets(pid).values())
 
 
-def run_case(install, tls, dns, ca, case, prior_failure=False):
+MODEL_GATE_CASES = ('control','payload','expired','binding-before-claim','binding-after-claim')
+
+
+def wait_gate_stop(trace, number):
+    # The issuer is a grandchild of the provisioner. The tracer observes the
+    # kernel group-stop; a printed line alone cannot release this barrier.
+    until=time.monotonic()+12
+    while time.monotonic()<until:
+        if trace.exists() and trace.read_text().count('--- stopped by SIGSTOP ---')>=number: return
+        time.sleep(.015)
+    raise TimeoutError(f'missing dispatch group-stop {number}')
+
+
+def break_consumption(f, rid):
+    # Change only the auxiliary binding; the confirmed proposal, issuance and directory survive.
+    original,=f.query('SELECT fingerprint FROM consumed_requests WHERE request_id=?',(rid,))[0]
+    changed=bytes([original[0]^1])+original[1:]
+    f.query('UPDATE consumed_requests SET fingerprint=? WHERE request_id=?',(changed,rid))
+    assert f.query('SELECT fingerprint FROM consumed_requests WHERE request_id=?',(rid,))==[(changed,)]
+
+
+def dispatch_result(f, genesis, proc, issuer, evidence, case, rid, task_floor):
+    expected={'control':'Eligible','payload':'PayloadMismatch','expired':'Expired',
+              'binding-before-claim':'ReconciliationRequired','binding-after-claim':'ReconciliationRequired'}[case]
+    permit_kinds=[18,1,11,12,13]
+    claimed=case!='binding-before-claim'
+    refusal=case in ('payload','expired')
+    trace=evidence/'traces'/f'trace.{issuer}'
+    claim_seen=resume=None
+    if case!='control':
+        wait_gate_stop(trace,1)  # after authenticated approval, outside the writer gate
+        replay(f,genesis,permit_kinds)
+        directory,=(f.root/'attempts').iterdir()
+        held,=[fd for fd in Path(f'/proc/{issuer}/fd').iterdir() if os.path.samestat(fd.stat(),directory.stat())]
+        if not claimed: break_consumption(f,rid)
+        os.kill(issuer,signal.SIGCONT)
+        if claimed:
+            wait_gate_stop(trace,2)  # SQLite commit of the claim, before custody Confirm
+            cp,pledge=f.verify()[2:4]
+            assert pledge[:64]==cp and int.from_bytes(pledge[64:72],'little')==6
+            os.kill(issuer,signal.SIGCONT)
+            wait_gate_stop(trace,3)
+            replay(f,genesis,[*permit_kinds,14])  # confirmed claim, no pending pledge
+            assert os.path.samestat(held.stat(),directory.stat())
+            claim_seen=tls_fixture.now_ms()
+            if case=='binding-after-claim': break_consumption(f,rid)
+            (f.root/'gate-proof-input').write_bytes(bytes([int(case=='payload')]))
+            if case=='expired':
+                # Capability construction preceded the confirmed claim. Waiting a full
+                # 90 seconds from read-back is conservative and uses the real boot clock.
+                until=claim_seen+90_000
+                while tls_fixture.now_ms()<until:
+                    time.sleep(max(0,until-tls_fixture.now_ms())/1000)
+            resume=tls_fixture.now_ms()
+            os.kill(issuer,signal.SIGCONT)
+            if refusal:
+                wait_gate_stop(trace,4)  # refusal committed, still awaiting Confirm
+                cp,pledge=f.verify()[2:4]
+                assert pledge[:64]==cp and int.from_bytes(pledge[64:72],'little')==7
+                os.kill(issuer,signal.SIGCONT)
+    output,err=proc.communicate(timeout=12)
+    lines=output.decode().splitlines()
+    assert not err and proc.returncode==int(case!='control') and lines[-1]=='DispatchGate '+expected, (lines,err)
+    kinds=permit_kinds+[14]*claimed+[8]*refusal
+    events=replay(f,genesis,kinds)
+    finished=tls_fixture.now_ms()
+    assert finished<task_floor+180_000  # expiry cannot be the outer task deadline
+    projection=None
+    if case in ('control','expired','payload'):
+        with server(f,'receipts',2,rid):  # real request-aware replay requires 1/2 and a consumed claim
+            projection=[1,2]
+    directory,=(f.root/'attempts').iterdir()
+    assert not list(directory.iterdir())
+    pair,=f.query('SELECT request_id, store_id, epoch, sequence, catalog_id, payload_digest, event_digest, fingerprint FROM consumed_requests')
+    return dict(dispatch_case=case,issuer_pid=issuer,outcome=expected,output=lines,projection=projection,**custody_tip(f),
+                consumed_row=[field.hex() for field in pair],request_mark=os.getxattr(directory,'user.warband.request.v1').hex(),
+                commit_mark=os.getxattr(directory,'user.warband.commit.v1').hex(),history=[w.hex() for w in events],
+                task_floor_ms=task_floor,claim_seen_ms=claim_seen,resume_ms=resume,finished_ms=finished)
+
+
+def run_case(install, tls, dns, ca, case, prior_failure=False, dispatch=None, evidence=None):
     with request_store() as f:
         command(f,'provision',['Ready'])
         genesis=f.verify()[2][32:]
@@ -157,6 +237,7 @@ def run_case(install, tls, dns, ca, case, prior_failure=False):
         dns.queries=[]; dns.case='control'; dns.hold=True; dns.release.clear()
         sni=[]
         tls.set_servername_callback(lambda sock,name,ctx:sni.append(name))
+        task_floor=tls_fixture.now_ms()
         with tls_fixture.observing(endpoint), started(install,f) as (proc,source):
             assert source.recv(2)==b'K'
             courier,=children(proc.pid)
@@ -233,13 +314,17 @@ def run_case(install, tls, dns, ca, case, prior_failure=False):
                 else:
                     assert cli(f,wire,b'approve',payload=b'abc')[0]==0
                 terminal=line(proc)
-                assert terminal=='Permitted' and proc.wait(timeout=6)==0
-                settled=replay(f,genesis,[*prior,18,1,11,12,13])
-                with started(install,f) as (restart, other):
-                    assert restart.wait(timeout=8)!=0 and other.recv(2)==b''
-                assert replay(f,genesis,[*prior,18,1,11,12,13])==settled
-                assert settled[-2][56:88]==wire[8:40] and settled[-1][56:88]==settled[-2][8:40]
-                history=[v.hex() for v in settled]
+                assert terminal=='Permitted'
+                if dispatch:
+                    record=dispatch_result(f,genesis,proc,issuer,evidence,dispatch,rid,task_floor)
+                else:
+                    assert proc.wait(timeout=6)==0
+                    settled=replay(f,genesis,[*prior,18,1,11,12,13])
+                    with started(install,f) as (restart, other):
+                        assert restart.wait(timeout=8)!=0 and other.recv(2)==b''
+                    assert replay(f,genesis,[*prior,18,1,11,12,13])==settled
+                    assert settled[-2][56:88]==wire[8:40] and settled[-1][56:88]==settled[-2][8:40]
+                    history=[v.hex() for v in settled]
             else:
                 out,err=proc.communicate(timeout=12)
                 assert proc.returncode!=0 and not err and endpoint.token.encode() not in out
@@ -256,6 +341,12 @@ def run_case(install, tls, dns, ca, case, prior_failure=False):
         assert dns.queries==[1,28,1,28] and sni==[tls_fixture.HOST]
         assert endpoint.valid and endpoint.connections==1 and endpoint.requests==int(case!='system-roots')
         if case!='system-roots': assert endpoint.exact_body
+        if dispatch:
+            record.update(requests=endpoint.requests,connections=endpoint.connections,trust='private mount: synthetic CA',
+                          ca_bundle_sha256=ca,request_id=rid.hex(),proposal_binding=binding,
+                          binary_sha256=hashlib.sha256((install/'model-request').read_bytes()).hexdigest())
+            print(json.dumps(record),flush=True)
+            return
         print(json.dumps(dict(case='approval-after-failure' if prior_failure else case,**custody_tip(f),history=history,terminal=terminal,proposal_binding=binding,requests=endpoint.requests,connections=endpoint.connections,
               trust='system' if case=='system-roots' else 'private mount: synthetic CA',
               ca_bundle_sha256=hashlib.sha256(Path('/etc/ssl/certs/ca-certificates.crt').read_bytes()).hexdigest(),
@@ -323,7 +414,7 @@ def interrupted_observation(install, test_root, case):
                               pending=bool(f.verify()[3]))),flush=True)
 
 
-def main(install):
+def main(install, dispatch_evidence=None):
     if not __debug__: raise RuntimeError('qualification requires assertions')
     assert os.geteuid()==0 and os.uname().release=='6.8.0-142-generic'
     for ns in ('net','mnt'): assert os.stat('/proc/self/ns/'+ns).st_ino!=os.stat('/proc/1/ns/'+ns).st_ino
@@ -335,17 +426,24 @@ def main(install):
         dns.hold=False
         tls,cert,_=tls_fixture.fixture_tls(Path(tmp))
         ca=hashlib.sha256(cert.read_bytes()).hexdigest()
-        run_case(install,tls,dns,ca,'no-credential')
-        run_case(install,tls,dns,ca,'system-roots')
-        with tempfile.TemporaryDirectory(dir='/var/lib') as variants:
-            test_root=Path(variants); test_root.chmod(0o755)
-            for case in ('retry','prepared','committed','tampered'):
-                interrupted_observation(install,test_root,case)
-        assert dns.queries==[1,28,1,28]  # No new query since the system-roots control.
+        if dispatch_evidence is None:
+            run_case(install,tls,dns,ca,'no-credential')
+            run_case(install,tls,dns,ca,'system-roots')
+            with tempfile.TemporaryDirectory(dir='/var/lib') as variants:
+                test_root=Path(variants); test_root.chmod(0o755)
+                for case in ('retry','prepared','committed','tampered'):
+                    interrupted_observation(install,test_root,case)
+            assert dns.queries==[1,28,1,28]  # No new query since the system-roots control.
         bundle='/etc/ssl/certs/ca-certificates.crt'
         subprocess.run(['mount','--bind',cert,bundle],check=True)
         try:
             assert hashlib.sha256(Path(bundle).read_bytes()).hexdigest()==ca
+            if dispatch_evidence is not None:
+                assert hashlib.sha256((install/'normal/model-request').read_bytes()).digest()!=hashlib.sha256((install/'proof/model-request').read_bytes()).digest()
+                for case in MODEL_GATE_CASES:
+                    binary=install/('normal' if case=='control' else 'proof')
+                    run_case(binary,tls,dns,ca,'approve',dispatch=case,evidence=dispatch_evidence)
+                return
             for case in ('approve','issuer-death','courier-death'): run_case(install,tls,dns,ca,case)
             run_case(install,tls,dns,ca,'approve',prior_failure=True)
         finally:
@@ -405,5 +503,7 @@ if __name__=='__main__':
     if not __debug__: raise SystemExit('qualification requires assertions')
     if len(sys.argv)==3 and sys.argv[1]=='--grade-histories':
         grade_histories(Path(sys.argv[2]))
+    elif len(sys.argv)==4 and sys.argv[1]=='--dispatch':
+        main(Path(sys.argv[2]).resolve(strict=True),Path(sys.argv[3]).resolve(strict=True))
     else:
         main(Path(sys.argv[1]).resolve(strict=True))

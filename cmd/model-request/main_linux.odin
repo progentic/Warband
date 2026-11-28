@@ -19,13 +19,27 @@ review_admission :: proc(live:^r.PreparedProposal,id:[16]u8,start:i64) -> int {
 	peer:u32
 	sock:=client.wb_approval_socket(1,&peer)
 	if sock<0 { return 1 }
-	defer l.close(l.Fd(sock))
+	defer if sock>=0 { l.close(l.Fd(sock)) }
 	fmt.println("AwaitingOperator")
 	fd:=client.wb_approval_accept(sock,peer,start+180_000)
 	if fd<0 { return 1 }
-	defer l.close(l.Fd(fd))
-	result:=r.marker_review(fd,peer,live,start,cast(^mem.Arena)context.allocator.data,id)
+	defer if fd>=0 { l.close(l.Fd(fd)) }
+	arena:=cast(^mem.Arena)context.allocator.data
+	result:=r.marker_review(fd,peer,live,start,arena,id)
 	fmt.println(result.status)
+	when #config(WARBAND_MODEL_DISPATCH,false) {
+		if result.status==.Permitted {
+			l.close(l.Fd(fd))
+			l.close(l.Fd(sock))
+			fd,sock=-1,-1
+			when #config(WARBAND_MARKER_GATE_PROOF,false) {
+				if l.kill(l.getpid(),.SIGSTOP)!=.NONE { return 1 }
+			}
+			outcome:=r.model_dispatch_gate(live,&result.grant,peer,start,arena,id)
+			fmt.println("DispatchGate",outcome)
+			return 0 if outcome==.Eligible else 1
+		}
+	}
 	return 0 if result.status==.Permitted || result.status==.Rejected else 1
 }
 

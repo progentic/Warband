@@ -154,8 +154,8 @@ record_gate_refusal :: proc(w: store.VerifiedWriter,s: ^client.Session,snap: ^In
 
 @(private)
 gate_locked :: proc(w: store.VerifiedWriter,s: ^client.Session,root: e.Checkpoint,prepared: ^PreparedProposal,
-                    slot: ^Maybe(LiveGrant),q: ^MarkerOffer,policy: u64,claimed: bool,deadline: i64,order: ^WorkerOrder) -> Threshold {
-	snap,state := intake_snapshot(w,s,root)
+                    slot: ^Maybe(LiveGrant),q: ^MarkerOffer,policy: u64,claimed: bool,deadline: i64,order: ^WorkerOrder,request_id: Maybe([16]u8)) -> Threshold {
+	snap,state := review_snapshot(w,s,root,request_id)
 	if state!=.Ready { return .ReconciliationRequired }
 	h,valid := review_history(snap)
 	if !valid { return .ReconciliationRequired }
@@ -223,7 +223,7 @@ gate_locked :: proc(w: store.VerifiedWriter,s: ^client.Session,root: e.Checkpoin
 
 @(private)
 gate_round :: proc(prepared: ^PreparedProposal,slot: ^Maybe(LiveGrant),q: ^MarkerOffer,supplied_policy: Maybe(u64),
-                   operator: u32,admission: i64,claimed: bool,arena: ^mem.Arena,order: ^WorkerOrder=nil) -> Threshold {
+                   operator: u32,admission: i64,claimed: bool,arena: ^mem.Arena,order: ^WorkerOrder=nil,request_id: Maybe([16]u8)=nil) -> Threshold {
 	temp := mem.begin_arena_temp_memory(arena)
 	defer mem.end_arena_temp_memory(temp)
 	context.allocator=mem.arena_allocator(arena)
@@ -246,13 +246,24 @@ gate_round :: proc(prepared: ^PreparedProposal,slot: ^Maybe(LiveGrant),q: ^Marke
 		when #config(WARBAND_MARKER_GATE_PROOF,false) {
 			if observation,supplied := supplied_policy.(u64); supplied && claimed { policy=observation }
 		}
-		result=gate_locked(w,&s,root,prepared,slot,q,policy,claimed,min(start+30_000,admission+180_000),order)
+		result=gate_locked(w,&s,root,prepared,slot,q,policy,claimed,min(start+30_000,admission+180_000),order,request_id)
 	}
 	if !store.close_writer(&w) || s.exhausted { return .ReconciliationRequired }
 	return result
 }
 
 marker_threshold :: proc(prepared: ^PreparedProposal,slot: ^Maybe(LiveGrant),operator: u32,admission: i64,arena: ^mem.Arena,execute:=false,complete:=false) -> Threshold {
+	return run_marker_threshold(prepared,slot,operator,admission,arena,execute,complete,nil)
+}
+
+// Stop at the broker boundary. Only the issuing process owns the live grant and directory.
+model_dispatch_gate :: proc(prepared:^PreparedProposal,slot:^Maybe(LiveGrant),operator:u32,admission:i64,arena:^mem.Arena,id:[16]u8) -> Threshold {
+	return run_marker_threshold(prepared,slot,operator,admission,arena,false,false,id)
+}
+
+@(private)
+run_marker_threshold :: proc(prepared:^PreparedProposal,slot:^Maybe(LiveGrant),operator:u32,admission:i64,arena:^mem.Arena,
+                             execute,complete:bool,request_id:Maybe([16]u8)) -> Threshold {
 	defer slot^=nil
 	if prepared==nil || slot^==nil { return .NoLiveGrant }
 	p := &prepared.proposal
@@ -260,7 +271,7 @@ marker_threshold :: proc(prepared: ^PreparedProposal,slot: ^Maybe(LiveGrant),ope
 	if err!=.None || p.expected_control_revision>max(u64)-2 { return .Unavailable }
 	q := MarkerOffer{p^,f,d,p.expected_task_version,p.expected_control_revision+1}
 	supplied_policy: Maybe(u64)
-	first := gate_round(prepared,slot,&q,nil,operator,admission,false,arena)
+	first := gate_round(prepared,slot,&q,nil,operator,admission,false,arena,request_id=request_id)
 	if first!=.Claimed { return first }
 	q.control+=1
 	when #config(WARBAND_MARKER_GATE_PROOF,false) {
@@ -288,7 +299,7 @@ marker_threshold :: proc(prepared: ^PreparedProposal,slot: ^Maybe(LiveGrant),ope
 	}
 	order := WorkerOrder{fd=-1}
 	defer if order.fd>=0 { l.close(order.fd) }
-	result := gate_round(prepared,slot,&q,supplied_policy,operator,admission,true,arena,&order if execute || complete else nil)
+	result := gate_round(prepared,slot,&q,supplied_policy,operator,admission,true,arena,&order if execute || complete else nil,request_id)
 	if (!execute && !complete) || result!=.Eligible { return result }
 	if order.fd<0 { return .ExecutionUncertain }
 	outcome: WorkerOutcome
