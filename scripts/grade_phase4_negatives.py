@@ -1,6 +1,8 @@
 """Seal or independently regrade the offline Phase 4 negative-path evidence."""
 import hashlib
 import json
+import re
+import struct
 from pathlib import Path
 import subprocess
 import sys
@@ -100,11 +102,110 @@ def grade(evidence):
                 boundary='Offline synthetic TLS on preproduction x64-review. Live provider and Phase 4 exit remain pending.')
 
 
-def inventory(directory):
+def grade_dispatch(directory):
+    rows=[r for r in records(directory/'model.jsonl') if 'dispatch_case' in r]
+    cases={r['dispatch_case']:r for r in rows}
+    expected={'control':'Eligible','payload':'PayloadMismatch','expired':'Expired',
+              'binding-before-claim':'ReconciliationRequired','binding-after-claim':'ReconciliationRequired'}
+    assert len(rows)==len(cases) and set(cases)==set(expected)
+    assert len({r['issuer_pid'] for r in rows})==len(rows)
+    legacy=[r for r in records(directory/'marker.jsonl') if 'marker_dispatch' in r]
+    names={'ordinary','paired','payload','fingerprint','supplied_policy','task','control','replacement',
+           'withdrawn','occupied','restart','recover_commit','recover_refusal','unconfirmed'}
+    assert len(legacy)==len(names) and {r['marker_dispatch'] for r in legacy}==names
+    for r in legacy:
+        if 'handoffs' in r:
+            assert r['worker_invocations']==0 and r['handoffs']==int(r['marker_dispatch'] in ('ordinary','paired'))
+    identities={}
+    for variant in ('normal','proof'):
+        hashes=[s.split()[0] for s in (directory/(variant+'-identity.txt')).read_text().splitlines() if s.endswith('/model-request')]
+        identities[variant],=hashes
+    assert identities['normal']!=identities['proof']
+    traces=directory/'traces'
+    sha=lambda b:hashlib.sha256(b).digest()
+    word=lambda n:struct.pack('<Q',n)
+    for case,row in cases.items():
+        claimed=case!='binding-before-claim'
+        refused=case in ('payload','expired')
+        variant='normal' if case=='control' else 'proof'
+        assert row['binary_sha256']==identities[variant]
+        assert row['trust']=='private mount: synthetic CA' and row['connections']==row['requests']==1
+        assert row['outcome']==expected[case] and row['pledge']==''
+        trace=(traces/f"trace.{row['issuer_pid']}").read_text()
+        execs=[s for s in trace.splitlines() if s.startswith(('execve(', 'execveat('))]
+        assert len(execs)==1 and f'/{variant}/model-request"' in execs[0] and '"handoff-abc"' in execs[0] and execs[0].endswith('= 0')
+        assert not re.search(r'^(?:clone3?|v?fork)\(',trace,re.M)
+        assert row['finished_ms']-row['task_floor_ms'] in range(180_000)
+        if case=='expired':
+            assert row['task_floor_ms']<=row['claim_seen_ms']<=row['resume_ms']<=row['finished_ms']
+            assert row['resume_ms']-row['claim_seen_ms']>=90_000
+
+        wires=[bytes.fromhex(h) for h in row['history']]
+        assert [w[6] for w in wires]==[18,1,11,12,13]+[14]*claimed+[8]*refused
+        cp=bytes.fromhex(row['checkpoint'])
+        head=wires[0][-32:]
+        for seq,wire in enumerate(wires,1):
+            ref=cp[:24]+word(seq)
+            assert wire[8:40]==ref and wire[-32:]==head
+            head=sha(b'warband.link.v1\0'+ref+head+sha(b'warband.event.v1\0'+wire[:-32]))
+        assert cp[24:]==word(len(wires))+head
+        issue,_,proposal,decision,permit=wires[:5]
+        rid=issue[56:72]
+        ref=proposal[8:40]
+        payload=proposal[187:-32]
+        fp=sha(b'warband.marker.proposal.v1\0'+ref+proposal[56:-32])
+        digest=sha(b'warband.event.v1\0'+proposal[:-32])
+        assert payload==b'abc' and issue[112:144]==sha(payload)
+        assert row['proposal_binding']==[ref.hex(),fp.hex()] and row['request_mark']==row['request_id']==rid.hex()
+        proof=bytes.fromhex(row['commit_mark'])
+        begin,end=struct.unpack_from('<QQ',issue,144)
+        assert len(proof)==56 and proof[:48]==rid+digest and begin<=int.from_bytes(proof[48:],'little')<end
+        stored_fp=fp if case in ('control','expired','payload') else bytes([fp[0]^1])+fp[1:]
+        assert [bytes.fromhex(x) for x in row['consumed_row']]==[rid,ref[:16],ref[16:24],ref[24:],
+                                                                 issue[108:112],sha(payload),digest,stored_fp]
+        assert decision[56:156]==ref+fp+struct.pack('<I',len(payload))+sha(payload) and decision[164]==1
+        assert permit[56:88]==decision[8:40] and permit[120]==1
+        assert row['projection']==([1,2] if case in ('control','expired','payload') else None)
+        output=[]
+        if claimed:
+            claim=wires[5]
+            assert claim[48:56]==struct.pack('<HHI',2,1,112)
+            assert claim[56:-32]==permit[8:40]+proposal[104:120]+permit[88:104]+word(1)+word(1)+fp
+            offered=bytearray(proposal)
+            if case=='payload': offered[187]^=1
+            offer=sha(b'warband.marker.dispatch.v1\0'+claim[8:40]+offered+fp+sha(payload)+word(1)+word(2))
+            if refused:
+                refusal=wires[-1]
+                reason=5 if case=='expired' else 9
+                assert refusal[48:56]==struct.pack('<HHI',2,1,68)
+                assert refusal[56:-32]==struct.pack('<BHB',3,reason,1)+claim[8:40]+offer
+            elif case=='control':
+                output.append(f'BrokerHandoff {ref[:16].hex()} 1 6 {proposal[104:120].hex()} {offer.hex()}')
+        assert row['output']==output+['DispatchGate '+expected[case]]
+    allowed={'python3','model-request','transport-normal','provision','review','systemd-run','systemctl',
+             'mount','umount','ip','openssl'}
+    for path in traces.glob('trace.*'):
+        for call in path.read_text().splitlines():
+            if call.startswith(('execve(', 'execveat(')) and call.endswith('= 0'):
+                executable=re.search(r'"([^"]+)"',call)
+                assert executable and Path(executable[1]).name in allowed, 'unexpected executable in dispatch run'
+    remaining='Downstream model-origin execution and acceptance, and live-provider evidence, remain open.'
+    expiry=cases['expired']
+    return dict(negative={
+        'WB-NEG-004':dict(model_dispatch='Confirmed spent claim, expired capability, zero handoffs.',
+                          refusal_reason=5, postclaim_hold_ms=expiry['resume_ms']-expiry['claim_seen_ms'], remaining=remaining),
+        'WB-NEG-008':dict(model_dispatch='Same-length mutation after claim, refusal bound to the changed offer, zero handoffs.',
+                          refusal_reason=9, remaining=remaining)},
+        control_handoffs=1, negative_handoffs=0, worker_launches=0, provenance_checks=['before claim','before handoff'],
+        marker_regressions=len(legacy))
+
+
+
+def inventory(directory, manifest_name="negative-manifest.json"):
     result = {}
     for path in sorted(directory.rglob('*')):
         if path.is_symlink(): raise ValueError('unexpected evidence symlink')
-        if path.is_file() and path!=directory/'negative-manifest.json':
+        if path.is_file() and path!=directory/manifest_name:
             data=path.read_bytes()
             clean_output(data)
             result[str(path.relative_to(directory))]=hashlib.sha256(data).hexdigest()
@@ -114,22 +215,27 @@ def inventory(directory):
 def main(args):
     if not __debug__ or len(args)<2: raise ValueError('qualification requires assertions, mode and evidence path')
     mode, directory = args[0],Path(args[1]).resolve(strict=True)
-    manifest = directory/'negative-manifest.json'
+    dispatch = mode in ('--seal-dispatch','--verify-dispatch')
+    manifest = directory/('dispatch-manifest.json' if dispatch else 'negative-manifest.json')
+    grader = grade_dispatch if dispatch else grade
     if mode=='--codecs' and len(args)==2:
         for pkg in codec_packages():
             execute_package(ROOT/'.local/toolchains/odin-linux_amd64/odin',directory/'codecs',pkg)
         return
-    if mode=='--verify' and len(args)==3:
+    if mode in ('--verify','--verify-dispatch') and len(args)==3:
         assert hashlib.sha256(manifest.read_bytes()).hexdigest()==args[2], 'manifest hash mismatch'
         report=json.loads(manifest.read_text())
-        assert report['files']==inventory(directory) and report['coverage']==grade(directory)
-    elif mode=='--seal' and len(args)==3:
+        assert report['files']==inventory(directory,manifest.name) and report['coverage']==grader(directory)
+    elif mode in ('--seal','--seal-dispatch') and len(args)==3:
         assert len(args[2])==40 and all(c in '0123456789abcdef' for c in args[2])
-        report=dict(tree=args[2], kernel='6.8.0-142-generic', coverage=grade(directory), files=inventory(directory))
+        report=dict(tree=args[2], kernel='6.8.0-142-generic', coverage=grader(directory), files=inventory(directory,manifest.name))
         with manifest.open('x') as stream: json.dump(report,stream,sort_keys=True,indent=2)
     else: raise ValueError('expected --codecs, --seal TREE or --verify MANIFEST_SHA256')
-    print(json.dumps(dict(tree=report['tree'], manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
-                          negative_rows=len(report['coverage']['negative']), learned_promotion='rejected')))
+    summary=dict(tree=report['tree'],manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
+                 negative_rows=len(report['coverage']['negative']))
+    if dispatch: summary['worker_launches']=report['coverage']['worker_launches']
+    else: summary['learned_promotion']='rejected'
+    print(json.dumps(summary))
 
 
 if __name__=='__main__':
