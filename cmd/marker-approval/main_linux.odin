@@ -68,7 +68,7 @@ run :: proc(arena: ^mem.Arena) -> int {
 	if len(os.args)<2 { return 2 }
 	mode := os.args[1]
 	request_id: Maybe([16]u8)
-	if mode=="receipts" && len(os.args)==3 {
+	if (mode=="receipts" || mode=="finalize") && len(os.args)==3 {
 		if len(os.args[2])!=32 { return 2 }
 		raw,ok:=hex.decode(transmute([]u8)os.args[2])
 		if !ok || len(raw)!=16 || string(hex.encode(raw))!=os.args[2] { return 2 }
@@ -80,7 +80,7 @@ run :: proc(arena: ^mem.Arena) -> int {
 	start := c.wb_elapsed_ms()
 	if start<0 { return 1 }
 	if mode=="finalize" {
-		outcome := r.marker_finalize(arena)
+		outcome := r.marker_finalize(arena,request_id)
 		fmt.println("Completion",outcome)
 		return 0 if outcome==.Completed || outcome==.Recorded || outcome==.CompletionIncomplete || outcome==.CompletionReconciliation else 1
 	}

@@ -9,14 +9,14 @@ import "core:sys/linux"
 TEST_STOP_SIGNAL :: linux.Signal.SIGSTOP
 STOP_AFTER_COMMIT :: #config(WARBAND_TEST_STOP_AFTER_COMMIT, false)
 
-confirm_stored :: proc(w: VerifiedWriter, s: ^client.Session, p: e.Pledge, expected: Maybe(Import), deadline: i64, marker := false, requests := false) -> bool {
+confirm_stored :: proc(w: VerifiedWriter, s: ^client.Session, p: e.Pledge, expected: Maybe(Import), deadline: i64, marker := false, requests := false, completion: Maybe(ModelCompletionBinding)=nil) -> bool {
 	if !client.within_budget(s,1) { return false }
 	row, ok := event_row((cast(^WriterState)w).db, {p.store,p.epoch,p.sequence},marker=marker,requests=requests)
 	if !ok || row.pledge != p || row.receipt != expected { return false }
-	if row.acceptance != nil || row.marker_acceptance != nil {
+	if row.acceptance != nil || row.marker_acceptance != nil || completion!=nil {
 		checkpoint := e.Checkpoint{p.store,p.epoch,p.sequence,p.head}
-		if row.marker_acceptance!=nil {
-			if !marker_index_snapshot(w,checkpoint,s) { return false }
+		if row.marker_acceptance!=nil || completion!=nil {
+			if !marker_index_snapshot(w,checkpoint,s,completion) { return false }
 		} else {
 			_, checked := acceptance_snapshot(w,checkpoint,s)
 			if !checked { return false }
@@ -60,6 +60,11 @@ append_pledged :: proc(w: VerifiedWriter,s: ^client.Session,cp: e.Checkpoint,pri
 	when #config(WARBAND_INTAKE_STOP, 0)==1 {
 		if marker && linux.kill(linux.getpid(),TEST_STOP_SIGNAL)!=.NONE { return {},false }
 	}
+	when #config(WARBAND_MODEL_ACCEPT_BINDING_STOP,false) {
+		if acceptance!=nil && acceptance.model!=nil {
+			if linux.kill(linux.getpid(),TEST_STOP_SIGNAL)!=.NONE { return {},false }
+		}
+	}
 	now := client.wb_elapsed_ms()
 	if now < start || now >= deadline || !client.within_budget(s,u64(cp.sequence)+1) || !commit_event(w,cp,prior,entry,bytes,acceptance,marker,request,model) { return {},false }
 	if request!=nil || model!=nil { request_probe(bytes[6],"committed") }
@@ -95,7 +100,9 @@ append_pledged :: proc(w: VerifiedWriter,s: ^client.Session,cp: e.Checkpoint,pri
 	if request!=nil && !request_inventory(w,request.after) { return {},false }
 	confirm_deadline:=deadline
 	if model!=nil && bytes[6]==11 { confirm_deadline=s.deadline }
-	if !watermark_matches(w,cp.store,mark) || !confirm_stored(w,s,p,entry,confirm_deadline,marker,request!=nil || model!=nil) { return {},false }
+	completion: Maybe(ModelCompletionBinding)
+	if acceptance!=nil { completion=acceptance.model }
+	if !watermark_matches(w,cp.store,mark) || !confirm_stored(w,s,p,entry,confirm_deadline,marker,request!=nil || model!=nil || completion!=nil,completion) { return {},false }
 	if request!=nil || model!=nil { request_probe(bytes[6],"confirmed") }
 	return {p.store,p.epoch,p.sequence,p.head},true
 }

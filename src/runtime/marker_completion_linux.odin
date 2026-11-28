@@ -26,7 +26,7 @@ completion_history :: proc(s: IntakeSnapshot) -> (CompletionHistory,bool) {
 	h: CompletionHistory
 	for row in s.rows[:int(s.cp.sequence)] {
 		switch row.bytes[6] {
-		case 1,8,13:
+		case 1,8,13,18,19,20:
 		case 11:
 			v,err := a.decode_marker_proposal(row.bytes,row.ref.store,row.ref.epoch)
 			if err!=.None || h.proposal.reference.sequence!=0 { return {},false }
@@ -140,7 +140,22 @@ inspect_marker :: proc(fd: l.Fd) -> (a.MarkerEntry,u64,[32]u8) {
 }
 
 @(private)
-record_marker_observation :: proc(order: ^WorkerOrder,p: a.MarkerProposal,outcome: WorkerOutcome,_arena: ^mem.Arena) -> (result: Threshold) {
+completion_binding :: proc(id:Maybe([16]u8),root:e.Checkpoint,snap:IntakeSnapshot) -> Maybe(store.ModelCompletionBinding) {
+	if rid,ok:=id.([16]u8); ok { return store.ModelCompletionBinding{rid,root,snap.receipts[:],verified_model_binding} }
+	return nil
+}
+
+@(private)
+completion_snapshot :: proc(w:store.VerifiedWriter,s:^client.Session,root:e.Checkpoint,id:Maybe([16]u8)) -> (IntakeSnapshot,IntakeOutcome) {
+	snap,status:=review_snapshot(w,s,root,id)
+	if id!=nil && status==.Ready && len(snap.replay.tasks)==1 && snap.replay.tasks[0].complete {
+		if !store.marker_index_snapshot(w,snap.cp,s,completion_binding(id,root,snap)) { return {},.IntegrityFault }
+	}
+	return snap,status
+}
+
+@(private)
+record_marker_observation :: proc(order: ^WorkerOrder,p: a.MarkerProposal,outcome: WorkerOutcome,_arena: ^mem.Arena,id:Maybe([16]u8)) -> (result: Threshold) {
 	when COMPLETION_PROOF {
 		if completion_probe()=='d' && order.fd>=0 { l.close(order.fd); order.fd=-1 }
 	}
@@ -163,7 +178,7 @@ record_marker_observation :: proc(order: ^WorkerOrder,p: a.MarkerProposal,outcom
 	defer if !store.close_writer(&w) { result=.CompletionUnconfirmed }
 	s := client.Session{path="endpoints/runtime.sock",uid=cust,store=root.store,epoch=1,deadline=start+60_000}
 	if !store.limit_writer_cache(w) { return result }
-	snap,status := intake_snapshot(w,&s,root)
+	snap,status := completion_snapshot(w,&s,root,id)
 	h,valid := completion_history(snap)
 	claim,claimed := h.claim.(a.MarkerClaim)
 	if status!=.Ready || !valid || !claimed || claim.reference!=order.claim || h.observation!=nil ||
@@ -181,7 +196,7 @@ record_marker_observation :: proc(order: ^WorkerOrder,p: a.MarkerProposal,outcom
 }
 
 @(private)
-recover_completion :: proc(_arena: ^mem.Arena) -> (recovered: bool,result: Threshold) {
+recover_completion :: proc(_arena: ^mem.Arena,id:Maybe([16]u8)) -> (recovered: bool,result: Threshold) {
 	root,cust,trusted := intake_configuration()
 	start := client.wb_elapsed_ms()
 	if !trusted || start<0 { return false,.CompletionUnconfirmed }
@@ -193,18 +208,18 @@ recover_completion :: proc(_arena: ^mem.Arena) -> (recovered: bool,result: Thres
 	defer if !store.close_writer(&w) { recovered=false; result=.CompletionUnconfirmed }
 	s := client.Session{path="endpoints/runtime.sock",uid=cust,store=root.store,epoch=1,deadline=start+60_000}
 	if !store.limit_writer_cache(w) { return false,.CompletionUnconfirmed }
-	snap,status := intake_snapshot(w,&s,root)
+	snap,status := completion_snapshot(w,&s,root,id)
 	if status==.Ready { return false,.Eligible }
 	if status!=.PendingConfirmation || snap.pending==nil || len(snap.rows)==0 { return false,.CompletionUnconfirmed }
 	tail := snap.rows[len(snap.rows)-1]
 	if tail.bytes[6]<15 || tail.bytes[6]>17 { return false,.CompletionUnconfirmed }
 	p := snap.pending.(e.Pledge)
-	if !store.confirm_stored(w,&s,p,nil,s.deadline,marker=true) { return false,.CompletionUnconfirmed }
+	if !store.confirm_stored(w,&s,p,nil,s.deadline,marker=true,requests=id!=nil,completion=completion_binding(id,root,snap)) { return false,.CompletionUnconfirmed }
 	return true,.Eligible
 }
 
 @(private)
-record_evaluation :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
+record_evaluation :: proc(_arena: ^mem.Arena,id:Maybe([16]u8)) -> (result: Threshold) {
 	root,cust,trusted := intake_configuration()
 	start := client.wb_elapsed_ms()
 	if !trusted || start<0 { return .CompletionUnconfirmed }
@@ -217,7 +232,7 @@ record_evaluation :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
 	defer if !store.close_writer(&w) { result=.CompletionUnconfirmed }
 	s := client.Session{path="endpoints/runtime.sock",uid=cust,store=root.store,epoch=1,deadline=start+60_000}
 	if !store.limit_writer_cache(w) { return result }
-	snap,status := intake_snapshot(w,&s,root)
+	snap,status := completion_snapshot(w,&s,root,id)
 	h,valid := completion_history(snap)
 	if status!=.Ready || !valid { return result }
 	if accepted,exists := h.accepted.(a.MarkerAccepted); exists {
@@ -246,7 +261,7 @@ record_evaluation :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
 }
 
 @(private)
-record_acceptance :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
+record_acceptance :: proc(_arena: ^mem.Arena,id:Maybe([16]u8)) -> (result: Threshold) {
 	root,cust,trusted := intake_configuration()
 	start := client.wb_elapsed_ms()
 	if !trusted || start<0 { return .CompletionUnconfirmed }
@@ -259,7 +274,7 @@ record_acceptance :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
 	defer if !store.close_writer(&w) { result=.CompletionUnconfirmed }
 	s := client.Session{path="endpoints/runtime.sock",uid=cust,store=root.store,epoch=1,deadline=start+60_000}
 	if !store.limit_writer_cache(w) { return result }
-	snap,status := intake_snapshot(w,&s,root)
+	snap,status := completion_snapshot(w,&s,root,id)
 	h,valid := completion_history(snap)
 	if status!=.Ready || !valid { return result }
 	if accepted,exists := h.accepted.(a.MarkerAccepted); exists {
@@ -280,6 +295,7 @@ record_acceptance :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
 		switch completion_probe() {
 		case 'v': v.expected_control_revision-=1
 		case 'r': v.claim.sequence-=1
+		case 'e': v.evaluation.sequence-=1
 		case:
 		}
 	}
@@ -288,8 +304,9 @@ record_acceptance :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
 	when #config(WARBAND_COMPLETION_ACCEPT_BARRIER,false) {
 		if l.kill(l.getpid(),.SIGSTOP)!=.NONE { return result }
 	}
-	issue := store.append_marker_acceptance(w,&s,root,snap.cp,snap.receipts[:],v)
-	fmt.println("AcceptancePreflight",issue)
+	issue := store.append_marker_acceptance(w,&s,root,snap.cp,snap.receipts[:],v,completion_binding(id,root,snap))
+	if issue==.TransactionBindingInvalid { fmt.println("AcceptanceTransaction",issue) }
+	else { fmt.println("AcceptancePreflight",issue) }
 	switch issue {
 	case .None:
 	case .Unavailable: return .AcceptanceUnavailable
@@ -302,25 +319,26 @@ record_acceptance :: proc(_arena: ^mem.Arena) -> (result: Threshold) {
 	case .VerdictInvalid: return .AcceptanceVerdictInvalid
 	case .VersionsInvalid: return .AcceptanceVersionsInvalid
 	case .ReferenceInvalid: return .AcceptanceReferenceInvalid
+	case .RequestBindingInvalid,.TransactionBindingInvalid: return .ReconciliationRequired
 	case .CommitUnconfirmed: return .AcceptanceCommitUnconfirmed
 	}
 	fmt.println("CompletionRef",string(hex.encode(v.reference.store[:])),v.reference.epoch,v.reference.sequence)
 	return .Completed
 }
 
-marker_finalize :: proc(arena: ^mem.Arena) -> Threshold {
+marker_finalize :: proc(arena: ^mem.Arena,id:Maybe([16]u8)=nil) -> Threshold {
 	for _ in 0..<4 {
-		recovered,state := recover_completion(arena)
+		recovered,state := recover_completion(arena,id)
 		if state!=.Eligible { return state }
 		if recovered { continue }
-		result := record_evaluation(arena)
+		result := record_evaluation(arena,id)
 		if result!=.Eligible { return result }
-		return record_acceptance(arena)
+		return record_acceptance(arena,id)
 	}
 	return .CompletionUnconfirmed
 }
 
-marker_completion :: proc(order: ^WorkerOrder,p: a.MarkerProposal,outcome: WorkerOutcome,arena: ^mem.Arena) -> Threshold {
-	if observed := record_marker_observation(order,p,outcome,arena); observed!=.Eligible { return observed }
-	return marker_finalize(arena)
+marker_completion :: proc(order: ^WorkerOrder,p: a.MarkerProposal,outcome: WorkerOutcome,arena: ^mem.Arena,id:Maybe([16]u8)) -> Threshold {
+	if observed := record_marker_observation(order,p,outcome,arena,id); observed!=.Eligible { return observed }
+	return marker_finalize(arena,id)
 }

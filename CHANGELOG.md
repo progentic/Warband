@@ -4,6 +4,12 @@ All notable changes to Warband are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and version numbers follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.2.12 - 2026-11-28
+
+### Added
+
+- Added offline model-origin marker completion through confined execution, independent observation and evaluation, and at-most-once acceptance. The acceptance transaction rechecks the consumed request, and a fresh finalizer can recover confirmed evidence without a live grant.
+
 ## 0.2.11 - 2026-11-28
 
 ### Added

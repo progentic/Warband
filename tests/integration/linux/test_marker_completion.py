@@ -1,6 +1,7 @@
 """Qualify live marker observation, independent evaluation and atomic acceptance."""
 import contextlib
 import errno
+import json
 import os
 from pathlib import Path
 import shutil
@@ -45,10 +46,12 @@ def finish(f,binary='marker-approval'):
     return subprocess.run(['./review','finalize'],capture_output=True,timeout=20,**identity(f.root,f.runtime))
 
 
-def assert_events(f,mode,payload=PAYLOAD):
-    rows=canonical(f)
+def assert_events(f,mode,payload=PAYLOAD,model=False,prior=()):
+    all_rows=canonical(f)
+    assert [w[6] for w in all_rows[:len(prior)]]==list(prior)
+    rows=all_rows[len(prior):]
     accepted=mode in (None,'l')
-    assert [row[6] for row in rows]==([8,1,11,12,13,14,15,16,17] if accepted else [8,1,11,12,13,14,15,16])
+    assert [row[6] for row in rows]==[18 if model else 8,1,11,12,13,14,15,16]+[17]*accepted
     observation,evaluation=rows[6:8]
     delivery={'l':2}.get(mode,1)
     stopped=mode!='u'
@@ -64,18 +67,18 @@ def assert_events(f,mode,payload=PAYLOAD):
         assert observation[108:148]==bytes(40)
     assert evaluation[56:88]==observation[8:40] and evaluation[88:120]==observation[56:88]
     assert evaluation[120:152]==sha(b'warband.event.v1\0'+observation[:-32])
-    verdict=1 if accepted or mode in ('v','r') else (2 if mode=='a' else 3)
+    verdict=1 if accepted or mode in ('v','r','e') else (2 if mode=='a' else 3)
     assert evaluation[154]==verdict
-    assert f.verify()[3:5]==(b'',20 if accepted else 18)
+    assert f.verify()[3:5]==(b'',2*len(all_rows)+(1 if model else 2))
     index=accepted_rows(f)
     if accepted:
         event=rows[8]
         assert event[56:88]==evaluation[8:40] and event[88:120]==observation[56:88]
         assert struct.unpack_from('<QQQ',event,136)==(1,2,2) and event[160]==2
-        assert len(index)==1 and index[0][1]==event[120:136] and index[0][2]==LE(9)
+        assert len(index)==1 and index[0][1]==event[120:136] and index[0][2]==event[32:40]
     else:
         assert index==[]
-    return rows,expected_bytes
+    return all_rows,expected_bytes
 
 
 def completion_case(mode=None):
@@ -94,7 +97,7 @@ def completion_case(mode=None):
                 assert line(runtime)=='Permitted LiveGrant true'
                 output=runtime.stdout.read().decode()
                 error=runtime.stderr.read()
-                expected_rc=1 if mode in ('v','r') else 0
+                expected_rc=1 if mode in ('v','r','e') else 0
                 assert runtime.wait(timeout=20)==expected_rc,(output,error,f.verify(),[row[6] for row in canonical(f)],accepted_rows(f))
             finally:
                 if runtime.poll() is None: runtime.kill()
@@ -246,6 +249,125 @@ def run():
     for stage in ('insert','wal'):
         acceptance_fault(stage)
     acceptance_contention()
+
+
+# Model cases reuse the existing worker installation, cgroup, supervisor and canonical byte oracles.
+MODEL_COMPLETIONS = {'control':'normal','prior-failure':'normal', 'lost':'fault', 'absent':'fault','partial':'fault','conflict':'fault',
+                     'no-stop':'fault','no-control':'fault','stale-version':'fault','stale-claim':'fault',
+                     'stale-evaluation':'fault','binding':'binding','commit15':'commit15','commit16':'commit16',
+                     'commit17':'commit17','contention':'race'}
+MODES = {'lost':'l','absent':'a','partial':'p','conflict':'c','no-stop':'u','no-control':'d',
+         'stale-version':'v','stale-claim':'r','stale-evaluation':'e'}
+
+
+def model_supervisor(f, genesis, case, services):
+    # Reuse Phase 3 setup before issuance. Both fixtures provision this empty parent.
+    (f.root/'attempts').rmdir()
+    install_case(f,genesis,MODES.get(case))
+    leaf=services.enter_context(group())
+    return services.enter_context(launcher(f,leaf))
+
+
+def model_result(f, genesis, proc, issuer, sup, case, rid, evidence, prior):
+    from test_issuer_handoff import break_consumption, wait_gate_stop
+    from test_workflow_admission import replay
+    trace=evidence/'traces'/f'trace.{issuer}'
+    histories=[18,1,11,12,13,14,15,16,17]
+    mode=MODES.get(case)
+    # This snapshot is deliberately broader than just row counts or stdout.
+    def state():
+        return (f.rows(),f.verify(),accepted_rows(f),f.query('SELECT * FROM consumed_requests'),
+                f.query('SELECT * FROM request_facts'))
+    finalizers=[]
+    def finalize():
+        digest=lambda:sha(json.dumps(state(),default=bytes.hex).encode()).hex()
+        before=digest()
+        with subprocess.Popen(['./review','finalize',rid.hex()],**identity(f.root,f.runtime),
+                              stdout=subprocess.PIPE,stderr=subprocess.PIPE) as finalizer:
+            out,err=finalizer.communicate(timeout=20)
+            assert not err
+            finalizers.append(dict(pid=finalizer.pid,rc=finalizer.returncode,output=out.decode().splitlines(), before=before, after=digest()))
+            return finalizer.returncode,out
+    interrupted=None
+    if case.startswith('commit') or case in ('contention','binding'):
+        wait_gate_stop(trace,1)
+        if case.startswith('commit'):
+            edge=int(case[-2:])
+            os.kill(issuer,signal.SIGKILL)
+            output,err=proc.communicate(timeout=10)
+            assert proc.returncode!=0 and not err
+            cp,pending=f.verify()[2:4]
+            rows=canonical(f)
+            assert [w[6] for w in rows]==histories[:edge-8]
+            assert pending[:64]==cp and int.from_bytes(cp[24:32],'little')==len(rows)-1
+            assert pending[64:72]==rows[-1][32:40] and pending[104:]==sha(b'warband.event.v1\0'+rows[-1][:-32])
+            assert len(accepted_rows(f))==int(edge==17)
+            interrupted=dict(checkpoint=cp.hex(),pledge=pending.hex(),history=[w.hex() for w in rows],
+                             index=[[x.hex() for x in row] for row in accepted_rows(f)])
+            rc,recovered=finalize()
+            assert rc==0 and (b'Completion Completed' in recovered or b'Completion Recorded' in recovered)
+        elif case=='contention':
+            replay(f,genesis,histories[:-1])
+            frozen=state()
+            assert not accepted_rows(f) and finalize()==(1,b'Completion CompletionUnconfirmed\n') and state()==frozen
+            os.kill(issuer,signal.SIGCONT)
+        else:
+            cp,pending=f.verify()[2:4]
+            assert pending[:64]==cp and pending[64:72]==LE(9)
+            assert [w[6] for w in canonical(f)]==histories[:-1] and not accepted_rows(f)
+            break_consumption(f,rid)
+            frozen=state()
+            os.kill(issuer,signal.SIGCONT)
+    if not case.startswith('commit'):
+        output,err=proc.communicate(timeout=20)
+        assert not err and proc.returncode==int(case.startswith('stale-') or case=='binding'),(case,output,err)
+    lines=output.decode().splitlines()
+    supervisor=sup.stdout.read().decode().splitlines()
+    assert sup.wait(timeout=10)==int(mode in ('l','u')),supervisor
+    if case=='binding':
+        assert 'AcceptanceTransaction TransactionBindingInvalid' in lines and 'ModelCompletion ReconciliationRequired' in lines
+        assert not accepted_rows(f) and state()==frozen
+        assert finalize()==(1,b'Completion CompletionUnconfirmed\n') and state()==frozen
+        rows=canonical(f)
+        expected=b'abc'
+    else:
+        rows,expected=assert_events(f,mode,b'abc',model=True,prior=prior)
+        replay(f,genesis,[w[6] for w in rows])
+        if case.startswith('stale-'):
+            stage='VersionsInvalid' if mode=='v' else 'ReferenceInvalid'
+            assert f'AcceptancePreflight {stage}' in lines
+        if rows[-1][6]==17:
+            settled=state()
+            rc,out=finalize()
+            assert rc==0 and out.splitlines()==[f'CompletionRef {STORE.hex()} 1 {len(rows)}'.encode(), b'Completion Recorded']
+            assert state()==settled
+    projection=None
+    if case!='binding':
+        with subprocess.Popen(['./review','receipts',rid.hex()],stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                              bufsize=0,**identity(f.root,f.runtime)) as reader:
+            try:
+                projection=[int(v) for v in line(reader).removeprefix('ConfirmedProjection ').split()]
+                assert projection==([2,3] if rows[-1][6]==17 else [1,2])
+                assert line(reader)=='ConfirmedClaimConsumed'
+            finally:
+                if reader.poll() is None: reader.kill()
+    directory,=(f.root/'attempts').iterdir()
+    leaf=directory/'marker'
+    if mode=='a':
+        assert not leaf.exists()
+        marker=None
+    else:
+        st=leaf.lstat()
+        assert leaf.is_file() and not leaf.is_symlink() and st.st_nlink==1 and leaf.read_bytes()==expected
+        marker=dict(device=st.st_dev,inode=st.st_ino,bytes=expected.hex(),owner=st.st_uid)
+    cp,pending=f.verify()[2:4]
+    pair,=f.query('SELECT request_id,store_id,epoch,sequence,catalog_id,payload_digest,event_digest,fingerprint FROM consumed_requests')
+    return dict(completion_case=case,issuer_pid=issuer,supervisor_pid=sup.service_pid,output=lines,supervisor=supervisor,
+                finalizers=finalizers,interrupted=interrupted,projection=projection,checkpoint=cp.hex(),pledge=pending.hex(),
+                history=[w.hex() for w in rows],index=[[x.hex() for x in row] for row in accepted_rows(f)],
+                directory=[directory.stat().st_dev,directory.stat().st_ino],marker=marker,
+                consumed_row=[x.hex() for x in pair],commit_mark=os.getxattr(directory,'user.warband.commit.v1').hex(),
+                request_mark=os.getxattr(directory,'user.warband.request.v1').hex())
 
 
 if __name__=='__main__':

@@ -261,6 +261,10 @@ model_dispatch_gate :: proc(prepared:^PreparedProposal,slot:^Maybe(LiveGrant),op
 	return run_marker_threshold(prepared,slot,operator,admission,arena,false,false,id)
 }
 
+model_complete_marker :: proc(prepared:^PreparedProposal,slot:^Maybe(LiveGrant),operator:u32,admission:i64,arena:^mem.Arena,id:[16]u8) -> Threshold {
+	return run_marker_threshold(prepared,slot,operator,admission,arena,true,true,id)
+}
+
 @(private)
 run_marker_threshold :: proc(prepared:^PreparedProposal,slot:^Maybe(LiveGrant),operator:u32,admission:i64,arena:^mem.Arena,
                              execute,complete:bool,request_id:Maybe([16]u8)) -> Threshold {
@@ -304,7 +308,7 @@ run_marker_threshold :: proc(prepared:^PreparedProposal,slot:^Maybe(LiveGrant),o
 	if order.fd<0 { return .ExecutionUncertain }
 	outcome: WorkerOutcome
 	executed := execute_marker(i32(order.fd),&order.request,&outcome)==1
-	if complete { return marker_completion(&order,p^,outcome,arena) }
+	if complete { return marker_completion(&order,p^,outcome,arena,request_id) }
 	if !executed { return .ExecutionUncertain }
 	return .WorkerStopped
 }
